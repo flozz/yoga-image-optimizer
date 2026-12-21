@@ -4,8 +4,10 @@ from pathlib import Path
 from gi.repository import Gtk
 from gi.repository import Gdk
 from gi.repository import Gio
+from gi.repository import GLib
 from gi.repository import GdkPixbuf
 from gi.repository import Pango
+from PIL import Image
 
 from . import APPLICATION_NAME, APPLICATION_ID
 from . import helpers
@@ -42,6 +44,11 @@ class MainWindow(Gtk.ApplicationWindow):
 
         header = self._builder.get_object("main_window_header")
         self.set_titlebar(header)
+        if os.environ.get("YOGA_IMAGE_GENERATOR"):
+            button = Gtk.Button(label=_("Generate…"))
+            button.connect("clicked", self._generate_image)
+            header.pack_start(button)
+            button.show()
 
         content = self._builder.get_object("main_window_content")
         self.add(content)
@@ -80,6 +87,74 @@ class MainWindow(Gtk.ApplicationWindow):
         # HACK: Translate the UI on Windows
         if os.name == "nt":
             gtk_builder_translation_hack(self._builder)
+
+    def _generate_image(self, button):
+        """Run an explicitly configured local script without blocking GTK."""
+        script = Path(os.environ.get("YOGA_IMAGE_GENERATOR", ""))
+
+        def report(message):
+            dialog = Gtk.MessageDialog(
+                transient_for=self,
+                modal=True,
+                message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.CLOSE,
+                text=message,
+            )
+            dialog.connect("response", lambda dialog, response: dialog.destroy())
+            dialog.show()
+
+        def ready():
+            app = self.get_application()
+            return app and app.current_state == app.STATE_MANAGE_IMAGES
+
+        def finished(child, result):
+            button.set_sensitive(True)
+            try:
+                ok, output, _stderr = child.communicate_utf8_finish(result)
+                if not self.get_application():
+                    return
+                if not ok or not child.get_successful():
+                    report(_("Image generation failed."))
+                    return
+                if not output.strip():
+                    return  # Cancelled
+                path = Path(output.rstrip("\r\n"))
+                if (
+                    path.parent != script.parent
+                    or path.is_symlink()
+                    or not path.is_file()
+                    or path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp")
+                ):
+                    report(_("Expected an image next to the generator script."))
+                    return
+                if not ready():
+                    report(_("Busy. Open the saved image manually when finished."))
+                    return
+                with Image.open(path) as image:
+                    if image.format not in ("PNG", "JPEG", "WEBP"):
+                        report(_("Unsupported image format."))
+                        return
+                self.get_application().add_image(path)
+            except (GLib.Error, OSError, ValueError, Image.DecompressionBombError):
+                report(_("Could not load the generated image."))
+
+        if not ready():
+            report(_("Please wait for the current operation to finish."))
+            return
+        if not script.is_absolute() or not script.is_file():
+            report(_("Configure an absolute path to a Python script."))
+            return
+        launcher = Gio.SubprocessLauncher.new(
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+        )
+        launcher.set_cwd(str(script.parent))
+        try:
+            child = launcher.spawnv(["python3", "-I", "-X", "utf8", str(script)])
+        except GLib.Error:
+            report(_("Could not start the image generator."))
+            return
+        button.set_sensitive(False)
+        child.communicate_utf8_async(None, None, finished)
 
     def set_accels_for_action_while_widget_focused(
         self, detailed_action_name, accels, widget
